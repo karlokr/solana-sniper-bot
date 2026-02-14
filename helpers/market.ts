@@ -3,7 +3,10 @@ import { GetStructureSchema, MARKET_STATE_LAYOUT_V3, publicKey, struct } from '@
 
 export const MINIMAL_MARKET_STATE_LAYOUT_V3 = struct([publicKey('eventQueue'), publicKey('bids'), publicKey('asks')]);
 export type MinimalMarketStateLayoutV3 = typeof MINIMAL_MARKET_STATE_LAYOUT_V3;
-export type MinimalMarketLayoutV3 = GetStructureSchema<MinimalMarketStateLayoutV3>;
+export type MinimalMarketLayoutV3 = GetStructureSchema<MinimalMarketStateLayoutV3> & {
+  baseVault?: PublicKey;
+  quoteVault?: PublicKey;
+};
 
 export async function getMinimalMarketV3(
   connection: Connection,
@@ -12,11 +15,18 @@ export async function getMinimalMarketV3(
 ): Promise<MinimalMarketLayoutV3> {
   const marketInfo = await connection.getAccountInfo(marketId, {
     commitment,
-    dataSlice: {
-      offset: MARKET_STATE_LAYOUT_V3.offsetOf('eventQueue'),
-      length: 32 * 3,
-    },
   });
 
-  return MINIMAL_MARKET_STATE_LAYOUT_V3.decode(marketInfo!.data);
+  if (!marketInfo?.data) {
+    throw new Error(`Failed to fetch market info for ${marketId.toBase58()}`);
+  }
+
+  const fullMarket = MARKET_STATE_LAYOUT_V3.decode(marketInfo.data);
+  return {
+    eventQueue: fullMarket.eventQueue,
+    bids: fullMarket.bids,
+    asks: fullMarket.asks,
+    baseVault: fullMarket.baseVault,
+    quoteVault: fullMarket.quoteVault,
+  };
 }

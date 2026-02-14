@@ -17,10 +17,16 @@ export class DefaultTransactionExecutor implements TransactionExecutor {
     latestBlockhash: BlockhashWithExpiryBlockHeight,
   ): Promise<{ confirmed: boolean; signature?: string, error?: string }> {
     logger.debug('Executing transaction...');
-    const signature = await this.execute(transaction);
 
-    logger.debug({ signature }, 'Confirming transaction...');
-    return this.confirm(signature, latestBlockhash);
+    try {
+      const signature = await this.execute(transaction);
+
+      logger.debug({ signature }, 'Confirming transaction...');
+      return this.confirm(signature, latestBlockhash);
+    } catch (error) {
+      logger.debug({ error }, 'Error executing transaction');
+      return { confirmed: false, error: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   private async execute(transaction: Transaction | VersionedTransaction) {

@@ -2,15 +2,18 @@ import {
   ComputeBudgetProgram,
   Connection,
   Keypair,
+  LAMPORTS_PER_SOL,
   PublicKey,
+  SystemProgram,
   TransactionMessage,
   VersionedTransaction,
 } from '@solana/web3.js';
 import {
   createAssociatedTokenAccountIdempotentInstruction,
   createCloseAccountInstruction,
-  getAccount,
+  createSyncNativeInstruction,
   getAssociatedTokenAddress,
+  NATIVE_MINT,
   RawAccount,
   TOKEN_PROGRAM_ID,
 } from '@solana/spl-token';
@@ -82,10 +85,30 @@ export class Bot {
 
   async validate() {
     try {
-      await getAccount(this.connection, this.config.quoteAta, this.connection.commitment);
+      const balance = await this.connection.getBalance(this.config.wallet.publicKey, this.connection.commitment);
+      const quoteAmountLamports = this.config.quoteToken.mint.equals(NATIVE_MINT)
+        ? Number(this.config.quoteAmount.raw)
+        : 0;
+      // Need quote amount + ~0.01 SOL for rent/fees
+      const minRequired = quoteAmountLamports + 0.01 * LAMPORTS_PER_SOL;
+
+      if (balance < minRequired) {
+        logger.error(
+          `Insufficient SOL balance: ${(balance / LAMPORTS_PER_SOL).toFixed(4)} SOL. ` +
+          `Need at least ${(minRequired / LAMPORTS_PER_SOL).toFixed(4)} SOL ` +
+          `(${this.config.quoteAmount.toFixed()} for trading + fees). ` +
+          `Wallet: ${this.config.wallet.publicKey.toString()}`,
+        );
+        return false;
+      }
+
+      logger.info(
+        `Wallet SOL balance: ${(balance / LAMPORTS_PER_SOL).toFixed(4)} SOL. ` +
+        `Will auto-wrap ${this.config.quoteAmount.toFixed()} ${this.config.quoteToken.symbol} per trade.`,
+      );
     } catch (error) {
       logger.error(
-        `${this.config.quoteToken.symbol} token account not found in wallet: ${this.config.wallet.publicKey.toString()}`,
+        `Failed to check wallet balance: ${this.config.wallet.publicKey.toString()}`,
       );
       return false;
     }
@@ -94,10 +117,10 @@ export class Bot {
   }
 
   public async buy(accountId: PublicKey, poolState: LiquidityStateV4) {
-    logger.trace({ mint: poolState.baseMint }, `Processing new pool...`);
+    logger.info({ mint: poolState.baseMint.toString() }, `🎯 Processing new pool for potential buy...`);
 
     if (this.config.useSnipeList && !this.snipeListCache?.isInList(poolState.baseMint.toString())) {
-      logger.debug({ mint: poolState.baseMint.toString() }, `Skipping buy because token is not in a snipe list`);
+      logger.debug({ mint: poolState.baseMint.toString() }, `⛔ Skipping buy - token is not in snipe list`);
       return;
     }
 
@@ -109,12 +132,14 @@ export class Bot {
     const numberOfActionsBeingProcessed =
       this.config.maxTokensAtTheTime - this.semaphore.getValue() + this.sellExecutionCount;
     if (this.semaphore.isLocked() || numberOfActionsBeingProcessed >= this.config.maxTokensAtTheTime) {
-      logger.debug(
+      logger.info(
         { mint: poolState.baseMint.toString() },
-        `Skipping buy because max tokens to process at the same time is ${this.config.maxTokensAtTheTime} and currently ${numberOfActionsBeingProcessed} tokens is being processed`,
+        `⏸️  Skipping buy - max concurrent tokens (${this.config.maxTokensAtTheTime}) reached. Currently processing: ${numberOfActionsBeingProcessed}`,
       );
       return;
     }
+
+    logger.debug({ mint: poolState.baseMint.toString() }, `✅ Acquiring semaphore lock for buy...`);
 
     await this.semaphore.acquire();
 
@@ -126,12 +151,14 @@ export class Bot {
       const poolKeys: LiquidityPoolKeysV4 = createPoolKeys(accountId, poolState, market);
 
       if (!this.config.useSnipeList) {
+        logger.debug({ mint: poolKeys.baseMint.toString() }, `🔍 Checking filters...`);
         const match = await this.filterMatch(poolKeys);
 
         if (!match) {
-          logger.trace({ mint: poolKeys.baseMint.toString() }, `Skipping buy because pool doesn't match filters`);
+          logger.info({ mint: poolKeys.baseMint.toString() }, `❌ Skipping buy - pool doesn't match filters`);
           return;
         }
+        logger.info({ mint: poolKeys.baseMint.toString() }, `✅ All filters passed!`);
       }
 
       for (let i = 0; i < this.config.maxBuyRetries; i++) {
@@ -214,14 +241,14 @@ export class Bot {
       const market = await this.marketStorage.get(poolData.state.marketId.toString());
       const poolKeys: LiquidityPoolKeysV4 = createPoolKeys(new PublicKey(poolData.id), poolData.state, market);
 
+      const shouldSell = await this.waitForSellSignal(tokenAmountIn, poolKeys);
+
+      if (!shouldSell) {
+        return;
+      }
+
       for (let i = 0; i < this.config.maxSellRetries; i++) {
         try {
-          const shouldSell = await this.waitForSellSignal(tokenAmountIn, poolKeys);
-
-          if (!shouldSell) {
-            return;
-          }
-
           logger.info(
             { mint: rawAccount.mint },
             `Send sell transaction attempt: ${i + 1}/${this.config.maxSellRetries}`,
@@ -312,28 +339,82 @@ export class Bot {
       poolKeys.version,
     );
 
+    // Build pre/post instructions based on direction
+    const preInstructions = [];
+    const postInstructions = [];
+
+    // Compute budget (for default executor only)
+    if (!this.isWarp && !this.isJito) {
+      preInstructions.push(
+        ComputeBudgetProgram.setComputeUnitPrice({ microLamports: this.config.unitPrice }),
+        ComputeBudgetProgram.setComputeUnitLimit({ units: this.config.unitLimit }),
+      );
+    }
+
+    if (direction === 'buy') {
+      // Create output token ATA
+      preInstructions.push(
+        createAssociatedTokenAccountIdempotentInstruction(
+          wallet.publicKey,
+          ataOut,
+          wallet.publicKey,
+          tokenOut.mint,
+        ),
+      );
+
+      // Auto-wrap SOL → WSOL: create WSOL ATA, transfer SOL, sync balance
+      if (tokenIn.mint.equals(NATIVE_MINT)) {
+        preInstructions.push(
+          createAssociatedTokenAccountIdempotentInstruction(
+            wallet.publicKey,
+            ataIn,
+            wallet.publicKey,
+            NATIVE_MINT,
+          ),
+          SystemProgram.transfer({
+            fromPubkey: wallet.publicKey,
+            toPubkey: ataIn,
+            lamports: BigInt(amountIn.raw.toString()),
+          }),
+          createSyncNativeInstruction(ataIn),
+        );
+
+        // After buy swap, close WSOL ATA to reclaim rent + leftover back to SOL
+        postInstructions.push(
+          createCloseAccountInstruction(ataIn, wallet.publicKey, wallet.publicKey),
+        );
+      }
+    } else {
+      // Sell direction: close the sold token's ATA
+      postInstructions.push(
+        createCloseAccountInstruction(ataIn, wallet.publicKey, wallet.publicKey),
+      );
+
+      // If selling into WSOL, create WSOL ATA to receive proceeds, then unwrap after
+      if (tokenOut.mint.equals(NATIVE_MINT)) {
+        preInstructions.push(
+          createAssociatedTokenAccountIdempotentInstruction(
+            wallet.publicKey,
+            ataOut,
+            wallet.publicKey,
+            NATIVE_MINT,
+          ),
+        );
+
+        // After sell, close WSOL ATA to unwrap proceeds back to SOL
+        postInstructions.push(
+          createCloseAccountInstruction(ataOut, wallet.publicKey, wallet.publicKey),
+        );
+      }
+    }
+
     const messageV0 = new TransactionMessage({
       payerKey: wallet.publicKey,
       recentBlockhash: latestBlockhash.blockhash,
       instructions: [
-        ...(this.isWarp || this.isJito
-          ? []
-          : [
-              ComputeBudgetProgram.setComputeUnitPrice({ microLamports: this.config.unitPrice }),
-              ComputeBudgetProgram.setComputeUnitLimit({ units: this.config.unitLimit }),
-            ]),
-        ...(direction === 'buy'
-          ? [
-              createAssociatedTokenAccountIdempotentInstruction(
-                wallet.publicKey,
-                ataOut,
-                wallet.publicKey,
-                tokenOut.mint,
-              ),
-            ]
-          : []),
+        ...preInstructions,
         ...innerTransaction.instructions,
-        ...(direction === 'sell' ? [createCloseAccountInstruction(ataIn, wallet.publicKey, wallet.publicKey)] : []),
+        ...postInstructions,
       ],
     }).compileToV0Message();
 
@@ -441,7 +522,7 @@ export class Bot {
 
         if (this.config.skipSellingIfLostMoreThan > 0) {
           const stopSellingFraction = this.config.quoteAmount
-            .mul(this.config.skipSellingIfLostMoreThan)
+            .mul(100 - this.config.skipSellingIfLostMoreThan)
             .numerator.div(new BN(100));
 
           const stopSellingAmount = new TokenAmount(this.config.quoteToken, stopSellingFraction, true);

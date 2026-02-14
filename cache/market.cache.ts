@@ -11,10 +11,6 @@ export class MarketCache {
 
     const accounts = await this.connection.getProgramAccounts(MAINNET_PROGRAM_ID.OPENBOOK_MARKET, {
       commitment: this.connection.commitment,
-      dataSlice: {
-        offset: MARKET_STATE_LAYOUT_V3.offsetOf('eventQueue'),
-        length: MINIMAL_MARKET_STATE_LAYOUT_V3.span,
-      },
       filters: [
         { dataSize: MARKET_STATE_LAYOUT_V3.span },
         {
@@ -27,8 +23,14 @@ export class MarketCache {
     });
 
     for (const account of accounts) {
-      const market = MINIMAL_MARKET_STATE_LAYOUT_V3.decode(account.account.data);
-      this.keys.set(account.pubkey.toString(), market);
+      const fullMarket = MARKET_STATE_LAYOUT_V3.decode(account.account.data);
+      this.keys.set(account.pubkey.toString(), {
+        eventQueue: fullMarket.eventQueue,
+        bids: fullMarket.bids,
+        asks: fullMarket.asks,
+        baseVault: fullMarket.baseVault,
+        quoteVault: fullMarket.quoteVault,
+      });
     }
 
     logger.debug({}, `Cached ${this.keys.size} markets`);

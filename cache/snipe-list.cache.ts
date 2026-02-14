@@ -5,13 +5,21 @@ import { logger, SNIPE_LIST_REFRESH_INTERVAL } from '../helpers';
 export class SnipeListCache {
   private snipeList: string[] = [];
   private fileLocation = path.join(__dirname, '../snipe-list.txt');
+  private intervalId: NodeJS.Timeout | undefined;
 
   constructor() {
-    setInterval(() => this.loadSnipeList(), SNIPE_LIST_REFRESH_INTERVAL);
+    this.intervalId = setInterval(() => this.loadSnipeList(), SNIPE_LIST_REFRESH_INTERVAL);
   }
 
   public init() {
     this.loadSnipeList();
+  }
+
+  public stop() {
+    if (this.intervalId) {
+      clearInterval(this.intervalId);
+      this.intervalId = undefined;
+    }
   }
 
   public isInList(mint: string) {

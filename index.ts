@@ -217,9 +217,15 @@ const runListener = async () => {
     cacheNewMarkets: CACHE_NEW_MARKETS,
   });
 
+  // Heartbeat logging every 30 seconds
+  setInterval(() => {
+    logger.trace('🔍 Bot is active - listening for new pools...');
+  }, 30000);
+
   listeners.on('market', (updatedAccountInfo: KeyedAccountInfo) => {
     const marketState = MARKET_STATE_LAYOUT_V3.decode(updatedAccountInfo.accountInfo.data);
     marketCache.save(updatedAccountInfo.accountId.toString(), marketState);
+    logger.trace({ marketId: updatedAccountInfo.accountId.toString() }, '📊 New market detected and cached');
   });
 
   listeners.on('pool', async (updatedAccountInfo: KeyedAccountInfo) => {
@@ -227,23 +233,54 @@ const runListener = async () => {
     const poolOpenTime = parseInt(poolState.poolOpenTime.toString());
     const exists = await poolCache.get(poolState.baseMint.toString());
 
+    // Log detailed pool info for ALL pools
+    const poolOpenDate = new Date(poolOpenTime * 1000);
+    const botStartDate = new Date(runTimestamp * 1000);
+    const isNew = poolOpenTime > runTimestamp;
+    
+    logger.debug({
+      mint: poolState.baseMint.toString(),
+      poolId: updatedAccountInfo.accountId.toString(),
+      poolOpenTime: poolOpenDate.toISOString(),
+      botStartTime: botStartDate.toISOString(),
+      isNew: isNew,
+      inCache: exists ? true : false,
+      baseMint: poolState.baseMint.toString(),
+      quoteMint: poolState.quoteMint.toString(),
+    }, `📊 Pool detected - ${isNew ? '🆕 NEW' : '⏰ OLD'} - ${exists ? '♻️ Already in cache' : '🔍 First time seeing'}`);
+
     if (!exists && poolOpenTime > runTimestamp) {
+      logger.info({ mint: poolState.baseMint.toString(), poolId: updatedAccountInfo.accountId.toString() }, '🆕 NEW POOL FOUND! Attempting to buy...');
       poolCache.save(updatedAccountInfo.accountId.toString(), poolState);
       await bot.buy(updatedAccountInfo.accountId, poolState);
     }
+    // Silently ignore old pools and already processed pools to reduce noise
   });
 
   listeners.on('wallet', async (updatedAccountInfo: KeyedAccountInfo) => {
     const accountData = AccountLayout.decode(updatedAccountInfo.accountInfo.data);
 
     if (accountData.mint.equals(quoteToken.mint)) {
+      logger.trace('Wallet change detected for quote token, skipping');
       return;
     }
 
+    logger.info({ mint: accountData.mint.toString() }, '💰 Token balance change detected - initiating sell');
     await bot.sell(updatedAccountInfo.accountId, accountData);
   });
 
   printDetails(wallet, quoteToken, bot);
+
+  // Graceful shutdown
+  const shutdown = async () => {
+    logger.info('Shutting down bot...');
+    await listeners.stop();
+    logger.info('Bot stopped.');
+    process.exit(0);
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 };
 
 runListener();

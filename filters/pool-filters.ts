@@ -51,15 +51,17 @@ export class PoolFilters {
       return true;
     }
 
+    logger.trace({ mint: poolKeys.baseMint.toString() }, `Running ${this.filters.length} filters...`);
     const result = await Promise.all(this.filters.map((f) => f.execute(poolKeys)));
     const pass = result.every((r) => r.ok);
 
     if (pass) {
+      logger.debug({ mint: poolKeys.baseMint.toString() }, `✅ All ${this.filters.length} filters passed`);
       return true;
     }
 
     for (const filterResult of result.filter((r) => !r.ok)) {
-      logger.trace(filterResult.message);
+      logger.debug(filterResult.message);
     }
 
     return false;

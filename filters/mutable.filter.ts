@@ -39,7 +39,7 @@ export class MutableFilter implements Filter {
       }
 
       const deserialize = this.metadataSerializer.deserialize(metadataAccount.data);
-      const mutable = !this.checkMutable || deserialize[0].isMutable;
+      const mutable = this.checkMutable && deserialize[0].isMutable;
       const hasSocials = !this.checkSocials || (await this.hasSocials(deserialize[0]));
       const ok = !mutable && hasSocials;
       const message: string[] = [];
@@ -70,8 +70,18 @@ export class MutableFilter implements Filter {
   }
 
   private async hasSocials(metadata: MetadataAccountData) {
-    const response = await fetch(metadata.uri);
-    const data = await response.json();
-    return Object.values(data?.extensions ?? {}).filter((value: any) => value).length > 0;
+    try {
+      const response = await fetch(metadata.uri);
+
+      if (!response.ok) {
+        return false;
+      }
+
+      const data = await response.json();
+      return Object.values(data?.extensions ?? {}).filter((value: any) => value).length > 0;
+    } catch {
+      logger.trace({ uri: metadata.uri }, 'Failed to fetch socials metadata');
+      return false;
+    }
   }
 }
